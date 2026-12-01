@@ -15,6 +15,8 @@
 import logging
 import os
 import time
+import urllib.error
+import urllib.request
 from urllib.parse import urlparse
 
 from kubernetes import client, config
@@ -58,6 +60,37 @@ def parse_cache_storage_uri(storage_uri: str) -> tuple[str, str]:
         )
 
     return schema_name, table_name
+
+
+def wait_for_seal(url: str, timeout: float, interval: float = 5.0) -> None:
+    """Wait until the cache head reports that the pushed dataset is sealed.
+
+    The head serves ``/sealed`` with 200 once the producer has pushed the data and
+    called the ``seal`` action, and 503 before that.
+
+    Raises:
+        TimeoutError: If the dataset is not sealed within ``timeout`` seconds.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            with urllib.request.urlopen(url, timeout=10) as response:
+                if response.status == 200:
+                    logging.info("Cache dataset is sealed")
+                    return
+        except urllib.error.HTTPError as e:
+            if e.code != 503:
+                logging.warning(f"Unexpected response from {url}: {e}")
+        except urllib.error.URLError as e:
+            logging.info(f"Cache head not reachable yet: {e.reason}")
+
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"Cache dataset was not sealed within {timeout} seconds. "
+                "Push the data to the cache and call the seal action."
+            )
+        logging.info("Waiting for the dataset to be pushed and sealed")
+        time.sleep(interval)
 
 
 class CacheInitializer(utils.DatasetProvider):
@@ -294,8 +327,11 @@ class CacheInitializer(utils.DatasetProvider):
                     selector={"app": f"{train_job_name}-cache-head"},
                     ports=[
                         client.V1ServicePort(
-                            protocol="TCP", port=50051, target_port=50051
-                        )
+                            name="grpc", protocol="TCP", port=50051, target_port=50051
+                        ),
+                        client.V1ServicePort(
+                            name="health", protocol="TCP", port=8080, target_port=8080
+                        ),
                     ],
                 ),
             )
@@ -350,3 +386,12 @@ class CacheInitializer(utils.DatasetProvider):
             return
 
         logging.info("Cache cluster creation completed")
+
+        # Push mode: the cache started empty. Complete only after the producer has
+        # pushed and sealed the dataset, so the trainers (which depend on this
+        # initializer) never start on missing or partial data.
+        if not metadata_loc:
+            wait_for_seal(
+                f"http://{train_job_name}-cache-service.{namespace}.svc:8080/sealed",
+                timeout=float(self.config.seal_timeout_seconds),
+            )

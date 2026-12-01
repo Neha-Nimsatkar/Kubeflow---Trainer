@@ -29,17 +29,21 @@ use datafusion::sql::TableReference;
 use futures::StreamExt;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tracing::{error, info};
 
 pub struct Distributor {
     ctx: Arc<SessionContext>,
     num_workers: usize,
-    data_file_provider: Arc<DataFileTableProvider>,
+    /// Iceberg source loaded at startup. `None` in push mode.
+    data_file_provider: Option<Arc<DataFileTableProvider>>,
     mem_table_name: String,
     worker_map: Arc<HashMap<String, String>>,
     arrow_schema: SchemaRef,
     pub(crate) total_row_count: AtomicU64,
+    /// Set once the dataset is complete. Pushes are rejected and reads allowed
+    /// only after this is true.
+    sealed: Arc<AtomicBool>,
     config: Arc<CacheConfig>,
 }
 
@@ -47,7 +51,7 @@ impl Distributor {
     pub fn new(
         ctx: Arc<SessionContext>,
         num_workers: usize,
-        data_file_provider: Arc<DataFileTableProvider>,
+        data_file_provider: Option<Arc<DataFileTableProvider>>,
         mem_table_name: String,
         worker_map: Arc<HashMap<String, String>>,
         arrow_schema: SchemaRef,
@@ -61,11 +65,22 @@ impl Distributor {
             worker_map,
             arrow_schema,
             total_row_count: AtomicU64::new(0),
+            sealed: Arc::new(AtomicBool::new(false)),
             config,
         }
     }
 
     pub async fn init(&mut self) -> Result<()> {
+        if self.data_file_provider.is_none() {
+            // Push mode: register an empty layout so the head reports ready, and
+            // wait for data through `ingest` followed by `seal`.
+            let empty = RecordBatch::new_empty(self.arrow_schema.clone());
+            let table = MemTable::try_new(self.arrow_schema.clone(), vec![vec![empty]])?;
+            self.ctx
+                .register_table(self.mem_table_name.clone(), Arc::new(table))?;
+            info!("No METADATA_LOC set, head started empty and waits for pushed data");
+            return Ok(());
+        }
         let _ = self.load_data_file_locs().await?;
         let df = self
             .ctx
@@ -101,7 +116,33 @@ impl Distributor {
         }
 
         self.distribute_data_files().await?;
+        // An Iceberg-loaded dataset is complete as soon as it is distributed.
+        self.sealed.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// Whether the dataset is complete and can be read.
+    pub fn is_sealed(&self) -> bool {
+        self.sealed.load(Ordering::SeqCst)
+    }
+
+    /// Shared seal flag, exposed on the head's `/sealed` HTTP endpoint.
+    pub fn sealed_flag(&self) -> Arc<AtomicBool> {
+        self.sealed.clone()
+    }
+
+    /// Marks the pushed dataset complete. Fails if nothing was pushed, so an
+    /// empty or failed push never lets the trainers start.
+    pub fn seal(&self) -> Result<u64> {
+        let total = self.total_row_count.load(Ordering::SeqCst);
+        if total == 0 {
+            return Err(DataFusionError::Execution(
+                "cannot seal: no data has been pushed".to_string(),
+            ));
+        }
+        self.sealed.store(true, Ordering::SeqCst);
+        info!("Dataset sealed with {} rows", total);
+        Ok(total)
     }
 
     pub async fn get_workers_to_connect(&self, start: u64, end: u64) -> Result<Vec<String>> {
@@ -136,6 +177,11 @@ impl Distributor {
     /// Accepts pushed rows: splits them across workers, sends each its chunk,
     /// then registers the layout table so training pods can find the data.
     pub async fn ingest(&self, batches: Vec<RecordBatch>) -> Result<()> {
+        if self.is_sealed() {
+            return Err(DataFusionError::Execution(
+                "cache is sealed: the dataset can no longer be changed".to_string(),
+            ));
+        }
         let schema = batches
             .first()
             .ok_or_else(|| DataFusionError::Execution("no batches pushed".to_string()))?
@@ -176,16 +222,16 @@ impl Distributor {
     }
 
     async fn load_data_file_locs(&self) -> Result<()> {
-        let memtable = MemTable::load(
-            self.data_file_provider.clone(),
-            Some(self.num_workers),
-            &self.ctx.state(),
-        )
-        .await
-        .map_err(|err: DataFusionError| {
-            error!("Error loading table: {}", err);
-            err
-        })?;
+        let provider = self
+            .data_file_provider
+            .clone()
+            .ok_or_else(|| DataFusionError::Execution("no Iceberg table configured".to_string()))?;
+        let memtable = MemTable::load(provider, Some(self.num_workers), &self.ctx.state())
+            .await
+            .map_err(|err: DataFusionError| {
+                error!("Error loading table: {}", err);
+                err
+            })?;
         self.ctx
             .register_table(self.mem_table_name.clone(), Arc::new(memtable))
             .map_err(|err: DataFusionError| {
@@ -303,5 +349,88 @@ mod ingest_tests {
             split_ranges(2, 4),
             vec![Some((0, 0)), Some((1, 1)), None, None]
         );
+    }
+}
+
+#[cfg(test)]
+mod seal_tests {
+    use super::Distributor;
+    use crate::config::config::{CacheConfig, DatasetConfig};
+    use arrow::array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use datafusion::prelude::SessionContext;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    fn push_mode_distributor() -> Distributor {
+        let layout_schema = Arc::new(Schema::new(vec![
+            Field::new("worker_ids", DataType::UInt64, false),
+            Field::new("row_start_indexes", DataType::UInt64, false),
+            Field::new("row_end_indexes", DataType::UInt64, false),
+        ]));
+        let config = Arc::new(CacheConfig {
+            dataset: DatasetConfig {
+                metadata_loc: None,
+                schema_name: "default".to_string(),
+                table_name: "reviews".to_string(),
+            },
+            connect_timeout: Duration::from_secs(1),
+        });
+        Distributor::new(
+            Arc::new(SessionContext::new()),
+            2,
+            None,
+            "memtable".to_string(),
+            Arc::new(HashMap::new()),
+            layout_schema,
+            config,
+        )
+    }
+
+    #[tokio::test]
+    async fn push_mode_starts_empty_and_unsealed() {
+        let mut distributor = push_mode_distributor();
+        distributor.init().await.unwrap();
+        assert!(!distributor.is_sealed());
+        assert_eq!(distributor.total_row_count.load(Ordering::SeqCst), 0);
+        let layout = distributor
+            .ctx
+            .sql("SELECT worker_ids FROM memtable")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(layout.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+    }
+
+    #[tokio::test]
+    async fn seal_fails_without_pushed_data() {
+        let mut distributor = push_mode_distributor();
+        distributor.init().await.unwrap();
+        assert!(distributor.seal().is_err());
+        assert!(!distributor.is_sealed());
+    }
+
+    #[tokio::test]
+    async fn seal_succeeds_after_data_and_blocks_further_pushes() {
+        let mut distributor = push_mode_distributor();
+        distributor.init().await.unwrap();
+        // Simulate a completed ingest.
+        distributor.total_row_count.store(10, Ordering::SeqCst);
+        assert_eq!(distributor.seal().unwrap(), 10);
+        assert!(distributor.sealed_flag().load(Ordering::SeqCst));
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "label",
+            DataType::Int64,
+            false,
+        )]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1, 2]))]).unwrap();
+        let err = distributor.ingest(vec![batch]).await.unwrap_err();
+        assert!(err.to_string().contains("sealed"));
     }
 }

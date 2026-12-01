@@ -27,9 +27,10 @@ use arrow_flight::{
     HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket,
     flight_service_server::FlightService,
 };
-use arrow_schema::DataType;
+use arrow_schema::{DataType, Field, Schema};
 use bincode::config;
 use bytes::Bytes;
+use datafusion::datasource::MemTable;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::{Stream, StreamExt, TryStreamExt};
 use std::pin::Pin;
@@ -421,6 +422,13 @@ pub async fn run(
     let dataset_config =
         DatasetConfig::from_env().map_err(|e| format!("Failed to load dataset config: {}", e))?;
 
+    // Push mode: no Iceberg table to load, so start with an empty memtable. The
+    // pod reports ready and the data arrives later through `do_put`.
+    if dataset_config.metadata_loc.is_none() {
+        register_empty_memtable(&ctx)?;
+        info!("No METADATA_LOC set, worker started empty and waits for pushed data");
+    }
+
     // Create readiness probe server
     let health_state = HealthState::new(ctx.clone(), "memtable".to_string());
     let health_router = worker_router(health_state);
@@ -437,7 +445,7 @@ pub async fn run(
     });
 
     let service = WorkerService {
-        metadata_loc: dataset_config.metadata_loc,
+        metadata_loc: dataset_config.metadata_loc.unwrap_or_default(),
         table_name: dataset_config.table_name,
         schema_name: dataset_config.schema_name,
         ctx: ctx.clone(),
@@ -455,4 +463,38 @@ pub async fn run(
 
     grpc_result?;
     Ok(())
+}
+
+/// Registers an empty `memtable` with only the `cache_index` column, so a worker
+/// started in push mode passes its readiness probe before any data is pushed.
+fn register_empty_memtable(ctx: &SessionContext) -> datafusion::common::Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        CACHE_INDEX_COLUMN,
+        DataType::UInt64,
+        false,
+    )]));
+    let table = MemTable::try_new(schema, vec![vec![]])?;
+    ctx.register_table("memtable", Arc::new(table))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod push_mode_tests {
+    use super::register_empty_memtable;
+    use crate::config::config::CACHE_INDEX_COLUMN;
+    use datafusion::prelude::SessionContext;
+
+    #[tokio::test]
+    async fn empty_memtable_is_queryable_and_has_no_rows() {
+        let ctx = SessionContext::new();
+        register_empty_memtable(&ctx).unwrap();
+        let batches = ctx
+            .sql(&format!("SELECT {CACHE_INDEX_COLUMN} FROM memtable"))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+    }
 }

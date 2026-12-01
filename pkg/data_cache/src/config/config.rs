@@ -32,7 +32,10 @@ pub struct IndexPair {
 /// Configuration for dataset metadata and table information
 #[derive(Debug, Clone)]
 pub struct DatasetConfig {
-    pub metadata_loc: String,
+    /// Iceberg metadata file to load at startup. `None` starts the cache empty
+    /// (push mode): data arrives through the head's `do_put` and is sealed with
+    /// the `seal` action.
+    pub metadata_loc: Option<String>,
     pub schema_name: String,
     pub table_name: String,
 }
@@ -47,7 +50,7 @@ pub struct CacheConfig {
 
 impl DatasetConfig {
     pub fn from_env() -> Result<Self, Box<dyn std::error::Error>> {
-        let metadata_loc = env::var("METADATA_LOC")?;
+        let metadata_loc = env::var("METADATA_LOC").ok().filter(|s| !s.is_empty());
         let schema_name = env::var("SCHEMA_NAME")?;
         let table_name = env::var("TABLE_NAME")?;
         Ok(DatasetConfig {

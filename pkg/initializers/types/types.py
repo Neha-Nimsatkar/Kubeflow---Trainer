@@ -68,7 +68,9 @@ class CacheDatasetInitializer:
     train_job_name: str
     cache_image: str
     iam_role: str
-    metadata_loc: str
+    # Iceberg metadata file to load. Unset starts the cache empty (push mode): the
+    # initializer then waits until the pushed dataset is sealed.
+    metadata_loc: Optional[str] = None
     cluster_size: str = "3"
     head_cpu: str = "1"
     head_mem: str = "1Gi"
@@ -78,3 +80,4 @@ class CacheDatasetInitializer:
     readiness_period_seconds: str = "10"
     readiness_timeout_seconds: str = "5"
     readiness_failure_threshold: str = "3"
+    seal_timeout_seconds: str = "3600"

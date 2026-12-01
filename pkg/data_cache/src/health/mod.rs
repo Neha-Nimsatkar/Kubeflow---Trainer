@@ -17,6 +17,7 @@ use datafusion::logical_expr::{col, lit};
 use datafusion::prelude::SessionContext;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{error, info};
 
 /// Health check state containing the session context for querying memtable
@@ -24,11 +25,34 @@ use tracing::{error, info};
 pub struct HealthState {
     pub ctx: Arc<SessionContext>,
     pub table_name: String,
+    /// Head only: whether the dataset is complete. Served on `/sealed`.
+    pub sealed: Arc<AtomicBool>,
 }
 
 impl HealthState {
     pub fn new(ctx: Arc<SessionContext>, table_name: String) -> Self {
-        Self { ctx, table_name }
+        Self {
+            ctx,
+            table_name,
+            sealed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Shares the head's seal flag with the `/sealed` endpoint.
+    pub fn with_sealed(mut self, sealed: Arc<AtomicBool>) -> Self {
+        self.sealed = sealed;
+        self
+    }
+}
+
+/// Data readiness handler for head service.
+/// Returns 200 OK once the dataset is sealed, 503 Service Unavailable before.
+/// The cache initializer polls this to know when the trainers may start.
+async fn sealed_head_handler(State(state): State<HealthState>) -> impl IntoResponse {
+    if state.sealed.load(Ordering::SeqCst) {
+        (StatusCode::OK, "sealed")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "not sealed")
     }
 }
 
@@ -123,6 +147,7 @@ async fn check_table_ready(
 pub fn head_router(state: HealthState) -> Router {
     Router::new()
         .route("/ready", get(ready_head_handler))
+        .route("/sealed", get(sealed_head_handler))
         .with_state(state)
 }
 
@@ -239,6 +264,26 @@ mod tests {
             .await
             .unwrap();
 
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_sealed_endpoint_follows_seal_flag() {
+        let sealed = Arc::new(AtomicBool::new(false));
+        let state = HealthState::new(create_test_context(), "memtable".to_string())
+            .with_sealed(sealed.clone());
+        let request = || {
+            Request::builder()
+                .uri("/sealed")
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        let response = head_router(state.clone()).oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        sealed.store(true, Ordering::SeqCst);
+        let response = head_router(state).oneshot(request()).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
     }
 

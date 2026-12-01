@@ -365,7 +365,7 @@ mod tests {
     fn test_config() -> Arc<CacheConfig> {
         Arc::new(CacheConfig {
             dataset: DatasetConfig {
-                metadata_loc: String::new(),
+                metadata_loc: None,
                 schema_name: String::new(),
                 table_name: String::new(),
             },

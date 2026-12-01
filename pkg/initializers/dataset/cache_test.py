@@ -12,13 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import urllib.error
 from unittest.mock import MagicMock, patch
 
 import pytest
 from kubernetes.client.rest import ApiException
 
 import pkg.initializers.utils.utils as utils
-from pkg.initializers.dataset.cache import CacheInitializer, parse_cache_storage_uri
+from pkg.initializers.dataset.cache import (
+    CacheInitializer,
+    parse_cache_storage_uri,
+    wait_for_seal,
+)
 
 
 @pytest.mark.parametrize(
@@ -77,6 +82,7 @@ def test_parse_cache_storage_uri(storage_uri, expected):
                 "readiness_period_seconds": "10",
                 "readiness_timeout_seconds": "5",
                 "readiness_failure_threshold": "3",
+                "seal_timeout_seconds": "3600",
             },
         ),
         (
@@ -103,6 +109,7 @@ def test_parse_cache_storage_uri(storage_uri, expected):
                 "readiness_period_seconds": "10",
                 "readiness_timeout_seconds": "5",
                 "readiness_failure_threshold": "3",
+                "seal_timeout_seconds": "3600",
             },
         ),
         (
@@ -131,6 +138,7 @@ def test_parse_cache_storage_uri(storage_uri, expected):
                 "readiness_period_seconds": "10",
                 "readiness_timeout_seconds": "5",
                 "readiness_failure_threshold": "3",
+                "seal_timeout_seconds": "3600",
             },
         ),
     ],
@@ -405,3 +413,109 @@ def test_download_dataset_stops_when_train_job_lookup_fails():
         mock_core_v1.create_namespaced_service_account.assert_not_called()
         mock_custom_api.create_namespaced_custom_object.assert_not_called()
         mock_core_v1.create_namespaced_service.assert_not_called()
+
+
+def _response(status):
+    response = MagicMock()
+    response.status = status
+    response.__enter__.return_value = response
+    return response
+
+
+def _not_sealed():
+    return urllib.error.HTTPError(
+        "http://head:8080/sealed", 503, "not sealed", {}, None
+    )
+
+
+@pytest.mark.parametrize(
+    "test_name, responses, timeout, expected_error",
+    [
+        ("sealed immediately", [_response(200)], 60, None),
+        (
+            "sealed after waiting",
+            [_not_sealed(), _not_sealed(), _response(200)],
+            60,
+            None,
+        ),
+        (
+            "head not reachable yet, then sealed",
+            [urllib.error.URLError("connection refused"), _response(200)],
+            60,
+            None,
+        ),
+        ("never sealed", [_not_sealed()] * 3, 0, TimeoutError),
+    ],
+)
+def test_wait_for_seal(test_name, responses, timeout, expected_error):
+    """The initializer completes only once the cache head reports the dataset sealed."""
+    print(f"Running test: {test_name}")
+
+    with patch(
+        "pkg.initializers.dataset.cache.urllib.request.urlopen", side_effect=responses
+    ), patch("pkg.initializers.dataset.cache.time.sleep"):
+        if expected_error:
+            with pytest.raises(expected_error):
+                wait_for_seal("http://head:8080/sealed", timeout=timeout)
+        else:
+            wait_for_seal("http://head:8080/sealed", timeout=timeout)
+
+    print("Test execution completed")
+
+
+def test_load_config_push_mode_without_metadata_loc():
+    """Without metadata_loc the config loads, and the cache starts empty."""
+    config = {
+        "storage_uri": "cache://default/reviews",
+        "train_job_name": "push-job",
+        "cache_image": "test-image:latest",
+        "iam_role": "local",
+    }
+    cache_initializer_instance = CacheInitializer()
+    with patch.object(utils, "get_config_from_env", return_value=config):
+        cache_initializer_instance.load_config()
+    assert cache_initializer_instance.config.metadata_loc is None
+
+
+def test_download_dataset_push_mode_waits_for_seal():
+    """In push mode the initializer waits for seal on the head's health port."""
+    config = {
+        "storage_uri": "cache://default/reviews",
+        "train_job_name": "push-job",
+        "cache_image": "test-image:latest",
+        "iam_role": "local",
+    }
+    cache_initializer_instance = CacheInitializer()
+    with patch.object(utils, "get_config_from_env", return_value=config):
+        cache_initializer_instance.load_config()
+
+    with patch(
+        "pkg.initializers.dataset.cache.get_namespace", return_value="test-namespace"
+    ), patch("pkg.initializers.dataset.cache.config"), patch(
+        "pkg.initializers.dataset.cache.client"
+    ) as mock_client, patch(
+        "pkg.initializers.dataset.cache.wait_for_seal"
+    ) as mock_wait:
+        mock_custom_api = MagicMock()
+        mock_client.CustomObjectsApi.return_value = mock_custom_api
+        mock_custom_api.get_namespaced_custom_object.side_effect = [
+            {
+                "apiVersion": "trainer.kubeflow.org/v1alpha1",
+                "kind": "TrainJob",
+                "metadata": {"name": "push-job", "uid": "test-uid"},
+            },
+            {"status": {"conditions": [{"type": "Available", "status": "True"}]}},
+        ]
+
+        cache_initializer_instance.download_dataset()
+
+        mock_wait.assert_called_once_with(
+            "http://push-job-cache-service.test-namespace.svc:8080/sealed",
+            timeout=3600.0,
+        )
+        lws_env = mock_custom_api.create_namespaced_custom_object.call_args.kwargs[
+            "body"
+        ]["spec"]["leaderWorkerTemplate"]["leaderTemplate"]["spec"]["containers"][0][
+            "env"
+        ]
+        assert "METADATA_LOC" not in {env["name"] for env in lws_env}

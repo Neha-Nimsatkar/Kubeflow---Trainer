@@ -167,6 +167,11 @@ impl FlightService for HeadService {
         &self,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
+        if !self.distributor.is_sealed() {
+            return Err(Status::unavailable(
+                "dataset is not sealed yet: push the data and call the seal action first",
+            ));
+        }
         let request = request.into_inner();
         let local_rank = request
             .path
@@ -261,6 +266,11 @@ impl FlightService for HeadService {
         .await
         .map_err(|e| Status::internal(format!("Flight data error: {}", e)))?;
 
+        if self.distributor.is_sealed() {
+            return Err(Status::failed_precondition(
+                "cache is sealed: the dataset can no longer be changed",
+            ));
+        }
         self.distributor
             .ingest(batches)
             .await
@@ -285,11 +295,36 @@ impl FlightService for HeadService {
     type DoActionStream =
         Pin<Box<dyn Stream<Item = Result<arrow_flight::Result, Status>> + Send + 'static>>;
 
+    /// Actions:
+    /// - `seal`: marks the pushed dataset complete. Returns the row count.
+    ///   Fails if nothing was pushed.
+    /// - `status`: returns `{"sealed": bool, "rows": u64}` as JSON.
     async fn do_action(
         &self,
-        _request: Request<Action>,
+        request: Request<Action>,
     ) -> Result<Response<Self::DoActionStream>, Status> {
-        todo!()
+        let action = request.into_inner();
+        let body = match action.r#type.as_str() {
+            "seal" => {
+                let rows = self
+                    .distributor
+                    .seal()
+                    .map_err(|e| Status::failed_precondition(e.to_string()))?;
+                rows.to_string()
+            }
+            "status" => format!(
+                r#"{{"sealed": {}, "rows": {}}}"#,
+                self.distributor.is_sealed(),
+                self.distributor.total_row_count.load(Ordering::SeqCst)
+            ),
+            other => {
+                return Err(Status::unimplemented(format!("unknown action: {other}")));
+            }
+        };
+        let result = arrow_flight::Result {
+            body: Bytes::from(body),
+        };
+        Ok(Response::new(futures::stream::iter([Ok(result)]).boxed()))
     }
 
     type ListActionsStream =
@@ -347,15 +382,21 @@ pub async fn run(
     let schema = arrow_schema();
     let cache_config = CacheConfig::shared_from_env()
         .map_err(|e| format!("Failed to load dataset config: {}", e))?;
-    let provider = DataFileTableProvider::new(
-        &cache_config.dataset.metadata_loc,
-        &cache_config.dataset.table_name,
-        &cache_config.dataset.schema_name,
-        schema.clone(),
-        num_workers,
-    )
-    .await
-    .map_err(|e| format!("Failed to create provider: {}", e))?;
+    // Without METADATA_LOC the head starts empty (push mode).
+    let provider = match &cache_config.dataset.metadata_loc {
+        Some(metadata_loc) => Some(Arc::new(
+            DataFileTableProvider::new(
+                metadata_loc,
+                &cache_config.dataset.table_name,
+                &cache_config.dataset.schema_name,
+                schema.clone(),
+                num_workers,
+            )
+            .await
+            .map_err(|e| format!("Failed to create provider: {}", e))?,
+        )),
+        None => None,
+    };
     let mut worker_map: HashMap<String, String> = HashMap::new();
     for (index, worker_uri) in workers.into_iter().enumerate() {
         worker_map.insert(index.to_string(), format!("grpc://{worker_uri}"));
@@ -363,7 +404,7 @@ pub async fn run(
     let mut distributor = Distributor::new(
         ctx.clone(),
         num_workers,
-        Arc::new(provider),
+        provider,
         "memtable".to_string(),
         Arc::new(worker_map),
         schema.clone(),
@@ -372,7 +413,8 @@ pub async fn run(
     let _ = distributor.init().await;
 
     // Create readiness probe server
-    let health_state = HealthState::new(ctx.clone(), "memtable".to_string());
+    let health_state = HealthState::new(ctx.clone(), "memtable".to_string())
+        .with_sealed(distributor.sealed_flag());
     let health_router = head_router(health_state);
     let health_port = std::env::var("HEALTH_PORT")
         .ok()
